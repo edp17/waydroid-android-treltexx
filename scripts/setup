@@ -1,0 +1,1424 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""First-time treltexx Waydroid Android 11 image bootstrap."""
+
+import argparse
+import configparser
+import hashlib
+import json
+import os
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+from io import StringIO
+from pathlib import Path
+
+
+PACKAGE = "waydroid-android-treltexx"
+SETUP_NAME = "waydroid-treltexx-setup"
+
+IMAGE_STORE = Path("/home/waydroid/images-lineage18.1-20250510")
+PREINSTALLED = Path("/etc/waydroid-extra/images")
+DOWNLOAD_DIR = Path("/home/waydroid/.treltexx-image-downloads")
+
+SYSTEM_NAME = "lineage-18.1-20250510-VANILLA-waydroid_arm-system.zip"
+VENDOR_NAME = "lineage-18.1-20250510-HALIUM_11-waydroid_arm-vendor.zip"
+
+SYSTEM_URL = (
+    "https://sourceforge.net/projects/waydroid/files/images/system/"
+    "lineage/waydroid_arm/%s/download" % SYSTEM_NAME
+)
+
+VENDOR_URL = (
+    "https://sourceforge.net/projects/waydroid/files/images/vendor/"
+    "waydroid_arm/%s/download" % VENDOR_NAME
+)
+
+SYSTEM_ZIP_SHA = (
+    "33398fd5056c8e1391a88728e6bf0848cacbcb0bc66c7a8fe6634e7665d6025d"
+)
+VENDOR_ZIP_SHA = (
+    "7dcc2a7543bb1588c209d932a580b9fed53a55879929a250ff80edea036f0722"
+)
+
+SYSTEM_ZIP_SIZE = 589886490
+VENDOR_ZIP_SIZE = 22966439
+
+SYSTEM_IMAGE_SHA = (
+    "bc032c68d99078088244ede3fd1316fb600ff09cd36559a4f43964fbdd4d78ff"
+)
+VENDOR_IMAGE_SHA = (
+    "ccb8080258dcc0935495f0f6e711bf1e99d19dccde81290c9fe557b2327aa978"
+)
+
+SYSTEM_IMAGE_SIZE = 1210585088
+VENDOR_IMAGE_SIZE = 46100480
+FINAL_VENDOR_IMAGE_SIZE = 100663296
+
+SYSTEM_CHANNEL = "https://ota.waydro.id/system"
+VENDOR_CHANNEL = "https://ota.waydro.id/vendor"
+
+SYSTEM_OTA = (
+    "https://ota.waydro.id/system/lineage/waydroid_arm/VANILLA.json"
+)
+VENDOR_OTA = (
+    "https://ota.waydro.id/vendor/waydroid_arm/HALIUM_11.json"
+)
+
+WAYDROID_CFG = Path("/var/lib/waydroid/waydroid.cfg")
+CONFIG_NODES = Path("/var/lib/waydroid/lxc/waydroid/config_nodes")
+BASE_PROP = Path("/var/lib/waydroid/waydroid_base.prop")
+LXC_CONFIG = Path("/var/lib/waydroid/lxc/waydroid/config")
+
+CONFIG_HELPER = Path(
+    "/usr/libexec/waydroid-config-treltexx/configure"
+)
+PREPARE_HELPER = Path(
+    "/usr/libexec/waydroid-android-treltexx/prepare"
+)
+
+IMAGE_STATE = Path("/home/waydroid/.treltexx-image-state.json")
+
+GRAPHICS_NAME = "treltexx-lineage18.1-graphics-stage1.tar.gz"
+GRAPHICS_SHA = (
+    "a5eec4865015401a020ec8654bcf897c41dae8666bc273b966422cdaa6764546"
+)
+
+REQUIRED_KERNEL_CONFIG = [
+    "CONFIG_VETH=y",
+    "CONFIG_NETFILTER_XT_TARGET_CHECKSUM=y",
+    "CONFIG_NET_CLS_CGROUP=y",
+    "CONFIG_BRIDGE=y",
+    "CONFIG_ANDROID_BINDER_IPC=y",
+    "CONFIG_ASHMEM=y",
+    "CONFIG_SW_SYNC_USER=y",
+]
+
+BINDER_DEVICES = {
+    "binder": "/dev/puddlejumper",
+    "vndbinder": "/dev/vndpuddlejumper",
+    "hwbinder": "/dev/hwpuddlejumper",
+}
+
+
+class SetupError(Exception):
+    pass
+
+
+def say(msg=""):
+    print(msg)
+    sys.stdout.flush()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+
+    with open(str(path), "rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+
+            if not chunk:
+                break
+
+            h.update(chunk)
+
+    return h.hexdigest()
+
+
+def run(args, check=True, capture=False):
+    say("+ " + " ".join(str(x) for x in args))
+
+    proc = subprocess.run(
+        [str(x) for x in args],
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None,
+        universal_newlines=True if capture else None,
+        check=False,
+    )
+
+    if check and proc.returncode != 0:
+        raise SetupError(
+            "command failed rc=%d: %s%s"
+            % (
+                proc.returncode,
+                " ".join(str(x) for x in args),
+                ("\n" + proc.stdout)
+                if capture and proc.stdout
+                else "",
+            )
+        )
+
+    return proc.returncode, proc.stdout if capture else ""
+
+
+def container_state():
+    try:
+        rc, out = run(
+            [
+                "lxc-info",
+                "-P",
+                "/var/lib/waydroid/lxc",
+                "-n",
+                "waydroid",
+                "-sH",
+            ],
+            check=False,
+            capture=True,
+        )
+
+        if rc == 0 and out.strip():
+            return out.strip()
+
+    except Exception:
+        pass
+
+    return "STOPPED"
+
+
+def ensure_stopped():
+    state = container_state()
+    say("container_state=%s" % state)
+
+    if state in ("RUNNING", "FROZEN"):
+        raise SetupError(
+            "Waydroid must be stopped before setup"
+        )
+
+    run(
+        ["systemctl", "stop", "waydroid-container.service"],
+        check=False,
+    )
+
+    state = container_state()
+
+    if state in ("RUNNING", "FROZEN"):
+        raise SetupError(
+            "Waydroid remained %s after stop request" % state
+        )
+
+
+def check_kernel():
+    say("=== kernel compatibility preflight ===")
+
+    config = Path("/proc/config.gz")
+
+    if not config.is_file():
+        raise SetupError(
+            "/proc/config.gz is missing; cannot verify treltexx kernel"
+        )
+
+    rc, text = run(
+        ["zcat", str(config)],
+        capture=True,
+    )
+
+    values = set(
+        line.strip()
+        for line in text.splitlines()
+    )
+
+    missing = [
+        item
+        for item in REQUIRED_KERNEL_CONFIG
+        if item not in values
+    ]
+
+    for item in REQUIRED_KERNEL_CONFIG:
+        say(
+            "%s %s"
+            % (
+                "OK " if item in values else "BAD",
+                item,
+            )
+        )
+
+    if missing:
+        raise SetupError(
+            "kernel is missing required options: %s"
+            % ", ".join(missing)
+        )
+
+    for label, path in BINDER_DEVICES.items():
+        p = Path(path)
+
+        if not p.exists():
+            raise SetupError(
+                "missing %s Binder device: %s"
+                % (label, path)
+            )
+
+        say("OK %s=%s" % (label, path))
+
+    for path in ("/dev/ion", "/dev/mali0"):
+        if not Path(path).exists():
+            raise SetupError(
+                "missing required graphics device: %s"
+                % path
+            )
+
+        say("OK %s" % path)
+
+
+def primary_user_home():
+    try:
+        entry = pwd.getpwuid(100000)
+    except KeyError:
+        return None
+
+    return Path(entry.pw_dir)
+
+
+def locate_graphics():
+    candidates = [
+        Path("/etc/waydroid-extra/treltexx/proprietary")
+        / GRAPHICS_NAME
+    ]
+
+    home = primary_user_home()
+
+    if home is not None:
+        candidates.extend(
+            [
+                home / "Downloads" / GRAPHICS_NAME,
+                home / GRAPHICS_NAME,
+            ]
+        )
+
+    wrong = []
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+
+        digest = sha256_file(path)
+
+        say(
+            "graphics_candidate=%s sha256=%s"
+            % (path, digest)
+        )
+
+        if digest == GRAPHICS_SHA:
+            return path
+
+        wrong.append(
+            "%s=%s" % (path, digest)
+        )
+
+    if wrong:
+        raise SetupError(
+            "graphics archive found with wrong SHA-256: %s"
+            % "; ".join(wrong)
+        )
+
+    raise SetupError(
+        "missing %s; expected SHA-256 %s"
+        % (GRAPHICS_NAME, GRAPHICS_SHA)
+    )
+
+
+def ensure_free_space():
+    Path("/home/waydroid").mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    required = (
+        SYSTEM_ZIP_SIZE
+        + SYSTEM_IMAGE_SIZE
+        + VENDOR_ZIP_SIZE
+        + FINAL_VENDOR_IMAGE_SIZE
+        + (256 * 1024 * 1024)
+    )
+
+    free = shutil.disk_usage(
+        "/home/waydroid"
+    ).free
+
+    say("home_free_bytes=%d" % free)
+    say("minimum_setup_free_bytes=%d" % required)
+
+    if free < required:
+        raise SetupError(
+            "not enough free space under /home; "
+            "need at least %.2f GiB free"
+            % (required / float(1024 ** 3))
+        )
+
+
+def download_with_curl(url, dst):
+    curl = shutil.which("curl")
+
+    if not curl:
+        return False
+
+    tmp = dst.with_name(
+        "." + dst.name + ".part"
+    )
+
+    if tmp.exists():
+        tmp.unlink()
+
+    rc, _ = run(
+        [
+            curl,
+            "-L",
+            "--fail",
+            "--show-error",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "-o",
+            str(tmp),
+            url,
+        ],
+        check=False,
+    )
+
+    if rc != 0:
+        if tmp.exists():
+            tmp.unlink()
+
+        return False
+
+    os.replace(str(tmp), str(dst))
+    return True
+
+
+def download_with_urllib(url, dst):
+    tmp = dst.with_name(
+        "." + dst.name + ".part"
+    )
+
+    if tmp.exists():
+        tmp.unlink()
+
+    say(
+        "Downloading with Python urllib: %s"
+        % url
+    )
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent":
+            "waydroid-android-treltexx/0.1.0"
+        },
+    )
+
+    with urllib.request.urlopen(
+        req,
+        timeout=60,
+    ) as response, open(str(tmp), "wb") as out:
+
+        while True:
+            chunk = response.read(
+                1024 * 1024
+            )
+
+            if not chunk:
+                break
+
+            out.write(chunk)
+
+        out.flush()
+        os.fsync(out.fileno())
+
+    os.replace(str(tmp), str(dst))
+
+
+def ensure_zip(
+    name,
+    url,
+    expected_sha,
+    expected_size,
+):
+    DOWNLOAD_DIR.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    path = DOWNLOAD_DIR / name
+
+    if path.is_file():
+        digest = sha256_file(path)
+        size = path.stat().st_size
+
+        if (
+            digest == expected_sha
+            and size == expected_size
+        ):
+            say(
+                "reusing verified download: %s"
+                % path
+            )
+            return path
+
+        say(
+            "discarding invalid cached download: %s"
+            % path
+        )
+        path.unlink()
+
+    say("=== download %s ===" % name)
+
+    if not download_with_curl(
+        url,
+        path,
+    ):
+        download_with_urllib(
+            url,
+            path,
+        )
+
+    size = path.stat().st_size
+    digest = sha256_file(path)
+
+    say("zip_size=%d" % size)
+    say("zip_sha256=%s" % digest)
+
+    if size != expected_size:
+        raise SetupError(
+            "downloaded ZIP size mismatch for %s"
+            % name
+        )
+
+    if digest != expected_sha:
+        raise SetupError(
+            "downloaded ZIP SHA-256 mismatch for %s"
+            % name
+        )
+
+    return path
+
+
+def extract_single_image(
+    zip_path,
+    image_basename,
+    final_path,
+    expected_sha,
+    expected_size,
+):
+    final_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    tmp = final_path.with_name(
+        "." + final_path.name + ".new"
+    )
+
+    if tmp.exists():
+        tmp.unlink()
+
+    with zipfile.ZipFile(
+        str(zip_path),
+        "r",
+    ) as zf:
+
+        matches = [
+            info
+            for info in zf.infolist()
+            if (
+                not info.is_dir()
+                and Path(info.filename).name
+                == image_basename
+            )
+        ]
+
+        if len(matches) != 1:
+            raise SetupError(
+                "%s expected exactly one %s, found %d"
+                % (
+                    zip_path.name,
+                    image_basename,
+                    len(matches),
+                )
+            )
+
+        info = matches[0]
+
+        if info.file_size != expected_size:
+            raise SetupError(
+                "%s uncompressed size mismatch in ZIP: %d"
+                % (
+                    image_basename,
+                    info.file_size,
+                )
+            )
+
+        say(
+            "extracting %s -> %s"
+            % (
+                info.filename,
+                final_path,
+            )
+        )
+
+        h = hashlib.sha256()
+        written = 0
+
+        with zf.open(
+            info,
+            "r",
+        ) as src, open(
+            str(tmp),
+            "wb",
+        ) as out:
+
+            while True:
+                chunk = src.read(
+                    1024 * 1024
+                )
+
+                if not chunk:
+                    break
+
+                out.write(chunk)
+                h.update(chunk)
+                written += len(chunk)
+
+            out.flush()
+            os.fsync(out.fileno())
+
+    digest = h.hexdigest()
+
+    if written != expected_size:
+        tmp.unlink()
+        raise SetupError(
+            "%s extracted size mismatch"
+            % image_basename
+        )
+
+    if digest != expected_sha:
+        tmp.unlink()
+        raise SetupError(
+            "%s extracted SHA-256 mismatch: %s"
+            % (
+                image_basename,
+                digest,
+            )
+        )
+
+    os.chmod(str(tmp), 0o644)
+    os.replace(
+        str(tmp),
+        str(final_path),
+    )
+
+    say(
+        "image_sha256=%s"
+        % digest
+    )
+
+
+def verify_image(
+    path,
+    expected_sha,
+    expected_size,
+    label,
+):
+    if not path.is_file():
+        raise SetupError(
+            "missing %s image: %s"
+            % (label, path)
+        )
+
+    size = path.stat().st_size
+    digest = sha256_file(path)
+
+    say(
+        "%s_image=%s"
+        % (label, path)
+    )
+    say(
+        "%s_size=%d"
+        % (label, size)
+    )
+    say(
+        "%s_sha256=%s"
+        % (label, digest)
+    )
+
+    if (
+        size != expected_size
+        or digest != expected_sha
+    ):
+        raise SetupError(
+            "%s image identity mismatch"
+            % label
+        )
+
+
+def prepared_vendor_matches(vendor):
+    if not IMAGE_STATE.is_file():
+        return False
+
+    try:
+        state = json.loads(
+            IMAGE_STATE.read_text()
+        )
+
+        return (
+            state.get("schema") == 1
+            and state["vendor"]["path"]
+            == str(vendor)
+            and state["vendor"]["size"]
+            == FINAL_VENDOR_IMAGE_SIZE
+            and vendor.stat().st_size
+            == FINAL_VENDOR_IMAGE_SIZE
+            and state["vendor"]["sha256"]
+            == sha256_file(vendor)
+            and state.get(
+                "graphics_archive_sha256"
+            )
+            == GRAPHICS_SHA
+        )
+
+    except Exception:
+        return False
+
+
+def ensure_images():
+    say(
+        "=== pinned Android 11 images ==="
+    )
+
+    IMAGE_STORE.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    os.chmod(
+        str(IMAGE_STORE),
+        0o755,
+    )
+
+    system = IMAGE_STORE / "system.img"
+    vendor = IMAGE_STORE / "vendor.img"
+
+    if system.is_file():
+        verify_image(
+            system,
+            SYSTEM_IMAGE_SHA,
+            SYSTEM_IMAGE_SIZE,
+            "system",
+        )
+
+    else:
+        z = ensure_zip(
+            SYSTEM_NAME,
+            SYSTEM_URL,
+            SYSTEM_ZIP_SHA,
+            SYSTEM_ZIP_SIZE,
+        )
+
+        extract_single_image(
+            z,
+            "system.img",
+            system,
+            SYSTEM_IMAGE_SHA,
+            SYSTEM_IMAGE_SIZE,
+        )
+
+        z.unlink()
+        say(
+            "removed verified system ZIP after extraction"
+        )
+
+    if vendor.is_file():
+        if prepared_vendor_matches(vendor):
+            say(
+                "reusing verified prepared vendor.img: %s"
+                % vendor
+            )
+
+        else:
+            verify_image(
+                vendor,
+                VENDOR_IMAGE_SHA,
+                VENDOR_IMAGE_SIZE,
+                "vendor",
+            )
+
+    else:
+        z = ensure_zip(
+            VENDOR_NAME,
+            VENDOR_URL,
+            VENDOR_ZIP_SHA,
+            VENDOR_ZIP_SIZE,
+        )
+
+        extract_single_image(
+            z,
+            "vendor.img",
+            vendor,
+            VENDOR_IMAGE_SHA,
+            VENDOR_IMAGE_SIZE,
+        )
+
+        z.unlink()
+        say(
+            "removed verified vendor ZIP after extraction"
+        )
+
+    return system, vendor
+
+
+def ensure_preinstalled_links(
+    system,
+    vendor,
+):
+    say(
+        "=== Waydroid preinstalled-image path ==="
+    )
+
+    PREINSTALLED.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    os.chmod(
+        str(PREINSTALLED),
+        0o755,
+    )
+
+    for link, target in (
+        (
+            PREINSTALLED / "system.img",
+            system,
+        ),
+        (
+            PREINSTALLED / "vendor.img",
+            vendor,
+        ),
+    ):
+        if link.is_symlink():
+            resolved = Path(
+                os.path.realpath(str(link))
+            )
+
+            if resolved == target:
+                say(
+                    "%s -> %s"
+                    % (link, target)
+                )
+                continue
+
+            raise SetupError(
+                "existing image symlink points elsewhere: "
+                "%s -> %s"
+                % (link, resolved)
+            )
+
+        if link.exists():
+            raise SetupError(
+                "%s already exists as a regular file; "
+                "move/remove the old image before setup"
+                % link
+            )
+
+        os.symlink(
+            str(target),
+            str(link),
+        )
+
+        say(
+            "%s -> %s"
+            % (link, target)
+        )
+
+
+def image_has_loop(path):
+    rc, out = run(
+        [
+            "losetup",
+            "-j",
+            os.path.realpath(str(path)),
+        ],
+        check=False,
+        capture=True,
+    )
+
+    return (
+        rc == 0
+        and bool(out.strip())
+    )
+
+
+def reject_loops(system, vendor):
+    if (
+        image_has_loop(system)
+        or image_has_loop(vendor)
+    ):
+        raise SetupError(
+            "Waydroid image loop attachment already exists; "
+            "reboot without starting Waydroid and retry"
+        )
+
+
+def initialized():
+    return WAYDROID_CFG.is_file()
+
+
+def run_waydroid_init(force):
+    say(
+        "=== initialize Waydroid 1.4.3 "
+        "with preinstalled Android 11 images ==="
+    )
+
+    if initialized() and not force:
+        raise SetupError(
+            "Waydroid is already initialized; "
+            "rerun with --force only if reinitialization "
+            "is intentional"
+        )
+
+    cmd = [
+        "waydroid",
+        "init",
+        "-f",
+        "-i",
+        str(PREINSTALLED),
+        "-c",
+        SYSTEM_CHANNEL,
+        "-v",
+        VENDOR_CHANNEL,
+        "-r",
+        "lineage",
+        "-s",
+        "VANILLA",
+    ]
+
+    rc, out = run(
+        cmd,
+        check=False,
+        capture=True,
+    )
+
+    if out:
+        sys.stdout.write(out)
+        sys.stdout.flush()
+
+    if rc != 0:
+        raise SetupError(
+            "waydroid init failed with rc=%d"
+            % rc
+        )
+
+    for path in (
+        WAYDROID_CFG,
+        CONFIG_NODES,
+        BASE_PROP,
+        LXC_CONFIG,
+    ):
+        if not path.is_file():
+            raise SetupError(
+                "waydroid init did not create expected file: %s"
+                % path
+            )
+
+
+def call_config_helper():
+    if not CONFIG_HELPER.is_file():
+        raise SetupError(
+            "missing waydroid-config-treltexx helper: %s"
+            % CONFIG_HELPER
+        )
+
+    run([str(CONFIG_HELPER)])
+
+
+def atomic_write(path, text):
+    st = (
+        path.stat()
+        if path.exists()
+        else None
+    )
+
+    fd, name = tempfile.mkstemp(
+        prefix=".%s." % path.name,
+        dir=str(path.parent),
+    )
+
+    tmp = Path(name)
+
+    try:
+        with os.fdopen(
+            fd,
+            "w",
+        ) as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+
+        if st:
+            os.chmod(
+                str(tmp),
+                stat.S_IMODE(st.st_mode),
+            )
+
+            try:
+                os.chown(
+                    str(tmp),
+                    st.st_uid,
+                    st.st_gid,
+                )
+
+            except PermissionError:
+                pass
+
+        else:
+            os.chmod(
+                str(tmp),
+                0o644,
+            )
+
+        os.replace(
+            str(tmp),
+            str(path),
+        )
+
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def pin_cfg_and_binders():
+    say(
+        "=== pin treltexx Android 11 metadata "
+        "and Binder configuration ==="
+    )
+
+    cfg = configparser.ConfigParser(
+        interpolation=None,
+        strict=False,
+    )
+
+    cfg.optionxform = str
+
+    with WAYDROID_CFG.open() as handle:
+        cfg.read_file(handle)
+
+    if not cfg.has_section("waydroid"):
+        raise SetupError(
+            "waydroid.cfg missing [waydroid]"
+        )
+
+    wanted = {
+        "arch": "arm",
+        "vendor_type": "HALIUM_11",
+        "images_path": str(PREINSTALLED),
+        "system_ota": SYSTEM_OTA,
+        "vendor_ota": VENDOR_OTA,
+        "binder": "puddlejumper",
+        "vndbinder": "vndpuddlejumper",
+        "hwbinder": "hwpuddlejumper",
+        "binder_protocol": "aidl3",
+        "service_manager_protocol": "aidl3",
+        "mount_overlays": "False",
+    }
+
+    for key, value in wanted.items():
+        cfg.set(
+            "waydroid",
+            key,
+            value,
+        )
+
+    buf = StringIO()
+
+    cfg.write(
+        buf,
+        space_around_delimiters=True,
+    )
+
+    atomic_write(
+        WAYDROID_CFG,
+        buf.getvalue(),
+    )
+
+    lines = CONFIG_NODES.read_text().splitlines()
+
+    targets = {
+        "dev/binder": "/dev/puddlejumper",
+        "dev/vndbinder": "/dev/vndpuddlejumper",
+        "dev/hwbinder": "/dev/hwpuddlejumper",
+    }
+
+    counts = dict(
+        (key, 0)
+        for key in targets
+    )
+
+    out = []
+
+    for line in lines:
+        stripped = line.strip()
+
+        if stripped.startswith(
+            "lxc.mount.entry = "
+        ):
+            parts = stripped.split()
+
+            if len(parts) >= 5:
+                target = parts[3]
+
+                if target in targets:
+                    parts[2] = targets[target]
+                    line = " ".join(parts)
+                    counts[target] += 1
+
+        out.append(line)
+
+    bad = [
+        key
+        for key, count in counts.items()
+        if count != 1
+    ]
+
+    if bad:
+        raise SetupError(
+            "expected exactly one generated Binder mount "
+            "for each target; counts=%s"
+            % counts
+        )
+
+    atomic_write(
+        CONFIG_NODES,
+        "\n".join(out) + "\n",
+    )
+
+    say("vendor_type=HALIUM_11")
+    say("binder=puddlejumper")
+    say("vndbinder=vndpuddlejumper")
+    say("hwbinder=hwpuddlejumper")
+    say("binder_protocol=aidl3")
+    say("service_manager_protocol=aidl3")
+
+
+def verify_cfg_and_nodes():
+    cfg = configparser.ConfigParser(
+        interpolation=None,
+        strict=False,
+    )
+
+    cfg.optionxform = str
+
+    with WAYDROID_CFG.open() as handle:
+        cfg.read_file(handle)
+
+    wd = cfg["waydroid"]
+
+    checks = {
+        "arch": "arm",
+        "vendor_type": "HALIUM_11",
+        "images_path": str(PREINSTALLED),
+        "system_ota": SYSTEM_OTA,
+        "vendor_ota": VENDOR_OTA,
+        "binder": "puddlejumper",
+        "vndbinder": "vndpuddlejumper",
+        "hwbinder": "hwpuddlejumper",
+        "binder_protocol": "aidl3",
+        "service_manager_protocol": "aidl3",
+        "mount_overlays": "False",
+    }
+
+    for key, expected in checks.items():
+        actual = wd.get(key)
+
+        if actual != expected:
+            raise SetupError(
+                "waydroid.cfg %s=%r, expected %r"
+                % (
+                    key,
+                    actual,
+                    expected,
+                )
+            )
+
+    text = CONFIG_NODES.read_text()
+
+    wanted_lines = [
+        (
+            "lxc.mount.entry = /dev/puddlejumper "
+            "dev/binder none bind,create=file,optional 0 0"
+        ),
+        (
+            "lxc.mount.entry = /dev/vndpuddlejumper "
+            "dev/vndbinder none bind,create=file,optional 0 0"
+        ),
+        (
+            "lxc.mount.entry = /dev/hwpuddlejumper "
+            "dev/hwbinder none bind,create=file,optional 0 0"
+        ),
+    ]
+
+    for line in wanted_lines:
+        if text.count(line) != 1:
+            raise SetupError(
+                "config_nodes missing exact Binder mount: %s"
+                % line
+            )
+
+
+def prepare_vendor(vendor, graphics):
+    say(
+        "=== prepare treltexx Android vendor image ==="
+    )
+
+    if not PREPARE_HELPER.is_file():
+        raise SetupError(
+            "missing image preparer: %s"
+            % PREPARE_HELPER
+        )
+
+    run(
+        [
+            str(PREPARE_HELPER),
+            "--vendor-image",
+            str(vendor),
+            "--graphics-archive",
+            str(graphics),
+            "--state-file",
+            str(IMAGE_STATE),
+        ]
+    )
+
+
+def verify_prepared_images(system, vendor):
+    verify_image(
+        system,
+        SYSTEM_IMAGE_SHA,
+        SYSTEM_IMAGE_SIZE,
+        "system",
+    )
+
+    if vendor.stat().st_size != FINAL_VENDOR_IMAGE_SIZE:
+        raise SetupError(
+            "vendor.img size=%d expected=%d"
+            % (
+                vendor.stat().st_size,
+                FINAL_VENDOR_IMAGE_SIZE,
+            )
+        )
+
+    if not prepared_vendor_matches(vendor):
+        raise SetupError(
+            "prepared vendor state does not match vendor.img"
+        )
+
+    say(
+        "vendor_after_size=%d"
+        % vendor.stat().st_size
+    )
+
+    say(
+        "vendor_after_sha256=%s"
+        % sha256_file(vendor)
+    )
+
+
+def status():
+    say("setup=%s" % SETUP_NAME)
+    say(
+        "container_state=%s"
+        % container_state()
+    )
+
+    system = IMAGE_STORE / "system.img"
+    vendor = IMAGE_STORE / "vendor.img"
+
+    for label, path in (
+        ("system", system),
+        ("vendor", vendor),
+    ):
+        if path.is_file():
+            say(
+                "%s=%s size=%d sha256=%s"
+                % (
+                    label,
+                    path,
+                    path.stat().st_size,
+                    sha256_file(path),
+                )
+            )
+
+        else:
+            say(
+                "%s=missing"
+                % label
+            )
+
+    say(
+        "waydroid_cfg=%s"
+        % (
+            "present"
+            if WAYDROID_CFG.is_file()
+            else "missing"
+        )
+    )
+
+    say(
+        "config_nodes=%s"
+        % (
+            "present"
+            if CONFIG_NODES.is_file()
+            else "missing"
+        )
+    )
+
+    say(
+        "image_state=%s"
+        % (
+            "present"
+            if IMAGE_STATE.is_file()
+            else "missing"
+        )
+    )
+
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "allow forced reinitialization "
+            "of an existing Waydroid configuration"
+        ),
+    )
+
+    parser.add_argument(
+        "--status",
+        action="store_true",
+    )
+
+    args = parser.parse_args()
+
+    if args.status:
+        return status()
+
+    if os.geteuid() != 0:
+        raise SetupError(
+            "run %s as root"
+            % SETUP_NAME
+        )
+
+    say(
+        "=== treltexx Waydroid clean setup ==="
+    )
+
+    say(
+        "Pinned system: %s"
+        % SYSTEM_NAME
+    )
+
+    say(
+        "Pinned vendor: %s"
+        % VENDOR_NAME
+    )
+
+    say(
+        "Initial profile: VANILLA + HALIUM_11"
+    )
+
+    ensure_stopped()
+    check_kernel()
+
+    graphics = locate_graphics()
+
+    ensure_free_space()
+
+    system, vendor = ensure_images()
+
+    ensure_preinstalled_links(
+        system,
+        vendor,
+    )
+
+    reject_loops(
+        system,
+        vendor,
+    )
+
+    run_waydroid_init(
+        args.force
+    )
+
+    call_config_helper()
+    pin_cfg_and_binders()
+    verify_cfg_and_nodes()
+
+    prepare_vendor(
+        vendor,
+        graphics,
+    )
+
+    call_config_helper()
+    pin_cfg_and_binders()
+    verify_cfg_and_nodes()
+
+    verify_prepared_images(
+        system,
+        vendor,
+    )
+
+    ensure_stopped()
+
+    say()
+    say(
+        "=== treltexx Waydroid setup complete ==="
+    )
+
+    say(
+        "system.img=%s"
+        % system
+    )
+
+    say(
+        "vendor.img=%s"
+        % vendor
+    )
+
+    say(
+        "Waydroid is intentionally left stopped."
+    )
+
+    say(
+        "Reboot the device before the first Android 11 start."
+    )
+
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+
+    except SetupError as exc:
+        print(
+            "%s: ERROR: %s"
+            % (
+                SETUP_NAME,
+                exc,
+            ),
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    except KeyboardInterrupt:
+        print(
+            "%s: interrupted"
+            % SETUP_NAME,
+            file=sys.stderr,
+        )
+        sys.exit(130)

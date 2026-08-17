@@ -1,0 +1,886 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+
+"""Prepare the pinned Waydroid Android 11 HALIUM_11 vendor image for treltexx."""
+
+import argparse
+import hashlib
+import json
+import os
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+
+PACKAGE = "waydroid-android-treltexx"
+
+DEFAULT_VENDOR_IMAGE = Path("/etc/waydroid-extra/images/vendor.img")
+DEFAULT_STATE_FILE = Path("/home/waydroid/.treltexx-image-state.json")
+PROPRIETARY_DIR = Path("/etc/waydroid-extra/treltexx/proprietary")
+
+STOCK_VENDOR_SIZE = 46100480
+FINAL_VENDOR_SIZE = 96 * 1024 * 1024
+
+STOCK_VENDOR_SHA = (
+    "ccb8080258dcc0935495f0f6e711bf1e99d19dccde81290c9fe557b2327aa978"
+)
+
+GRAPHICS_NAME = "treltexx-lineage18.1-graphics-stage1.tar.gz"
+GRAPHICS_SHA = (
+    "a5eec4865015401a020ec8654bcf897c41dae8666bc273b966422cdaa6764546"
+)
+
+SAME_PROCESS_CONTEXT = "u:object_r:same_process_hal_file:s0"
+
+GRAPHICS_FILES = {
+    "vendor/lib/egl/libGLES_mali.so": {
+        "image_path": "/lib/egl/libGLES_mali.so",
+        "sha256": (
+            "9d6a02557055ec1b145269cb39f602bce102da74ae4d71bd0a6169d8a4573da9"
+        ),
+    },
+    "vendor/lib/hw/gralloc.exynos5.so": {
+        "image_path": "/lib/hw/gralloc.exynos5.so",
+        "sha256": (
+            "a4c80cc96055a241a799d4578d935415ae3fa58e6d389adb3618389b7ada295b"
+        ),
+    },
+}
+
+
+class PrepError(Exception):
+    pass
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(str(path), "rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def require_tool(name):
+    path = shutil.which(name)
+    if not path:
+        raise PrepError("required tool is missing: %s" % name)
+    return path
+
+
+def run(argv, capture=False, check=True):
+    proc = subprocess.run(
+        [str(x) for x in argv],
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None,
+        universal_newlines=True,
+        check=False,
+    )
+
+    if check and proc.returncode != 0:
+        raise PrepError(
+            "command failed rc=%d: %s\n%s"
+            % (
+                proc.returncode,
+                " ".join(str(x) for x in argv),
+                proc.stdout or "",
+            )
+        )
+
+    if capture:
+        return proc.returncode, proc.stdout or ""
+
+    return proc.returncode, ""
+
+
+def container_state():
+    try:
+        rc, out = run(
+            [
+                "lxc-info",
+                "-P",
+                "/var/lib/waydroid/lxc",
+                "-n",
+                "waydroid",
+                "-sH",
+            ],
+            capture=True,
+            check=False,
+        )
+
+        if rc == 0 and out.strip():
+            return out.strip()
+    except Exception:
+        pass
+
+    return "STOPPED"
+
+
+def ensure_stopped():
+    state = container_state()
+
+    if state in ("RUNNING", "FROZEN"):
+        raise PrepError(
+            "Waydroid is %s; stop it before preparing Android images" % state
+        )
+
+
+def image_has_loop(path):
+    rc, out = run(
+        ["losetup", "-j", os.path.realpath(str(path))],
+        capture=True,
+        check=False,
+    )
+    return rc == 0 and bool(out.strip())
+
+
+def run_fsck(path):
+    proc = subprocess.run(
+        [require_tool("e2fsck"), "-fy", str(path)],
+        check=False,
+    )
+
+    # 0 = clean, 1 = errors corrected.
+    if proc.returncode not in (0, 1):
+        raise PrepError(
+            "e2fsck failed for %s with rc=%d" % (path, proc.returncode)
+        )
+
+
+def debugfs(image, command, write=False, check=True):
+    argv = [require_tool("debugfs")]
+
+    if write:
+        argv.append("-w")
+
+    argv += ["-R", command, str(image)]
+
+    rc, out = run(argv, capture=True, check=False)
+
+    fatal = (
+        "File not found by ext2_lookup",
+        "Filesystem opened read/only",
+        "Command not found",
+        "while opening filesystem",
+    )
+
+    if check and (rc != 0 or any(marker in out for marker in fatal)):
+        raise PrepError(
+            "debugfs failed: %s\n%s" % (command, out)
+        )
+
+    return out
+
+
+def debugfs_exists(image, path):
+    out = debugfs(
+        image,
+        "stat %s" % path,
+        check=False,
+    )
+
+    return (
+        "File not found by ext2_lookup" not in out
+        and "Inode:" in out
+    )
+
+
+def debugfs_mkdirs(image, path):
+    current = ""
+
+    for part in Path(path).parts:
+        if part == "/":
+            continue
+
+        current += "/" + part
+
+        if not debugfs_exists(image, current):
+            debugfs(
+                image,
+                "mkdir %s" % current,
+                write=True,
+            )
+
+            if not debugfs_exists(image, current):
+                raise PrepError(
+                    "failed to create image directory: %s" % current
+                )
+
+
+def debugfs_dump(image, image_path, host_path):
+    host_path = Path(host_path)
+
+    try:
+        host_path.unlink()
+    except FileNotFoundError:
+        pass
+
+    out = debugfs(
+        image,
+        "dump %s %s" % (image_path, host_path),
+        check=False,
+    )
+
+    if not host_path.is_file():
+        raise PrepError(
+            "cannot dump %s: %s" % (image_path, out)
+        )
+
+
+def debugfs_set_context(image, image_path, context):
+    with tempfile.NamedTemporaryFile(
+        prefix="treltexx-selinux-",
+        delete=False,
+    ) as tmp:
+        tmp.write(context.encode("ascii") + b"\0")
+        source = Path(tmp.name)
+
+    try:
+        debugfs(
+            image,
+            "ea_set -f %s %s security.selinux"
+            % (source, image_path),
+            write=True,
+        )
+
+        fd, name = tempfile.mkstemp(
+            prefix="treltexx-selinux-check-"
+        )
+        os.close(fd)
+        verify = Path(name)
+        verify.unlink()
+
+        try:
+            debugfs(
+                image,
+                "ea_get -f %s %s security.selinux"
+                % (verify, image_path),
+                check=False,
+            )
+
+            if not verify.is_file():
+                raise PrepError(
+                    "failed to read SELinux context for %s"
+                    % image_path
+                )
+
+            got = (
+                verify.read_bytes()
+                .rstrip(b"\0")
+                .decode("ascii")
+            )
+
+            if got != context:
+                raise PrepError(
+                    "SELinux context mismatch for %s: %r != %r"
+                    % (image_path, got, context)
+                )
+
+        finally:
+            try:
+                verify.unlink()
+            except FileNotFoundError:
+                pass
+
+    finally:
+        try:
+            source.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def debugfs_replace(image, image_path, source, expected_sha):
+    source = Path(source)
+
+    actual = sha256_file(source)
+
+    if actual != expected_sha:
+        raise PrepError(
+            "source SHA-256 mismatch for %s: %s"
+            % (source, actual)
+        )
+
+    debugfs_mkdirs(
+        image,
+        str(Path(image_path).parent),
+    )
+
+    if debugfs_exists(image, image_path):
+        debugfs(
+            image,
+            "rm %s" % image_path,
+            write=True,
+        )
+
+    debugfs(
+        image,
+        "write %s %s" % (source, image_path),
+        write=True,
+    )
+
+    debugfs(
+        image,
+        "set_inode_field %s mode 0%o"
+        % (image_path, stat.S_IFREG | 0o644),
+        write=True,
+    )
+
+    debugfs(
+        image,
+        "set_inode_field %s uid 0" % image_path,
+        write=True,
+    )
+
+    debugfs(
+        image,
+        "set_inode_field %s gid 0" % image_path,
+        write=True,
+    )
+
+    debugfs_set_context(
+        image,
+        image_path,
+        SAME_PROCESS_CONTEXT,
+    )
+
+    fd, name = tempfile.mkstemp(
+        prefix="treltexx-image-verify-"
+    )
+    os.close(fd)
+
+    verify = Path(name)
+    verify.unlink()
+
+    try:
+        debugfs_dump(
+            image,
+            image_path,
+            verify,
+        )
+
+        got = sha256_file(verify)
+
+        if got != expected_sha:
+            raise PrepError(
+                "image write verification failed for %s: %s"
+                % (image_path, got)
+            )
+
+    finally:
+        try:
+            verify.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def primary_user_home():
+    try:
+        return Path(pwd.getpwuid(100000).pw_dir)
+    except KeyError:
+        return None
+
+
+def locate_graphics_archive(explicit=None):
+    candidates = []
+
+    if explicit:
+        candidates.append(Path(explicit))
+
+    env = os.environ.get(
+        "WAYDROID_TRELTEXX_GRAPHICS_ARCHIVE"
+    )
+
+    if env:
+        candidates.append(Path(env))
+
+    candidates.append(
+        PROPRIETARY_DIR / GRAPHICS_NAME
+    )
+
+    home = primary_user_home()
+
+    if home is not None:
+        candidates.extend(
+            [
+                home / "Downloads" / GRAPHICS_NAME,
+                home / GRAPHICS_NAME,
+            ]
+        )
+
+    wrong = []
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+
+        digest = sha256_file(path)
+
+        if digest == GRAPHICS_SHA:
+            return path
+
+        wrong.append("%s=%s" % (path, digest))
+
+    if wrong:
+        raise PrepError(
+            "graphics archive found with wrong SHA-256: %s"
+            % "; ".join(wrong)
+        )
+
+    raise PrepError(
+        "missing %s; expected SHA-256 %s"
+        % (GRAPHICS_NAME, GRAPHICS_SHA)
+    )
+
+
+def safe_tar_name(name):
+    p = Path(name)
+    return not p.is_absolute() and ".." not in p.parts
+
+
+def extract_graphics(archive, destination):
+    destination = Path(destination)
+
+    with tarfile.open(str(archive), "r:*") as tf:
+        members = tf.getmembers()
+
+        for member in members:
+            if not safe_tar_name(member.name):
+                raise PrepError(
+                    "unsafe archive member: %s"
+                    % member.name
+                )
+
+        manifest_matches = [
+            x for x in members
+            if x.isfile()
+            and x.name.lstrip("./") == "SHA256SUMS"
+        ]
+
+        if len(manifest_matches) != 1:
+            raise PrepError(
+                "graphics archive must contain exactly one SHA256SUMS"
+            )
+
+        for rel, info in GRAPHICS_FILES.items():
+            matches = [
+                x for x in members
+                if x.isfile()
+                and x.name.lstrip("./") == rel
+            ]
+
+            if len(matches) != 1:
+                raise PrepError(
+                    "graphics archive expected exactly one %s, found %d"
+                    % (rel, len(matches))
+                )
+
+            source = tf.extractfile(matches[0])
+
+            if source is None:
+                raise PrepError(
+                    "cannot read archive member %s" % rel
+                )
+
+            target = destination / rel
+            target.parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            with open(str(target), "wb") as out:
+                shutil.copyfileobj(
+                    source,
+                    out,
+                    1024 * 1024,
+                )
+
+            source.close()
+
+            digest = sha256_file(target)
+
+            if digest != info["sha256"]:
+                raise PrepError(
+                    "graphics payload SHA-256 mismatch for %s: %s"
+                    % (rel, digest)
+                )
+
+
+def verify_pristine_vendor(vendor):
+    size = vendor.stat().st_size
+
+    if size != STOCK_VENDOR_SIZE:
+        raise PrepError(
+            "vendor.img size=%d; expected pristine size=%d"
+            % (size, STOCK_VENDOR_SIZE)
+        )
+
+    digest = sha256_file(vendor)
+
+    if digest != STOCK_VENDOR_SHA:
+        raise PrepError(
+            "vendor.img SHA-256=%s; expected pristine=%s"
+            % (digest, STOCK_VENDOR_SHA)
+        )
+
+
+def verify_payload_in_image(vendor):
+    results = {}
+
+    for rel, info in GRAPHICS_FILES.items():
+        fd, name = tempfile.mkstemp(
+            prefix="treltexx-final-verify-"
+        )
+        os.close(fd)
+
+        temp = Path(name)
+        temp.unlink()
+
+        try:
+            debugfs_dump(
+                vendor,
+                info["image_path"],
+                temp,
+            )
+
+            digest = sha256_file(temp)
+
+            if digest != info["sha256"]:
+                raise PrepError(
+                    "final payload mismatch for %s: %s"
+                    % (info["image_path"], digest)
+                )
+
+            results[info["image_path"]] = digest
+
+        finally:
+            try:
+                temp.unlink()
+            except FileNotFoundError:
+                pass
+
+    return results
+
+
+def load_state(path):
+    if not path.is_file():
+        return None
+
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return None
+
+
+def state_matches(state, vendor, archive):
+    if not state:
+        return False
+
+    try:
+        return (
+            state.get("schema") == 1
+            and state["vendor"]["path"]
+            == str(vendor)
+            and state["vendor"]["size"]
+            == vendor.stat().st_size
+            and state["vendor"]["sha256"]
+            == sha256_file(vendor)
+            and state["graphics_archive_sha256"]
+            == sha256_file(archive)
+            and vendor.stat().st_size
+            == FINAL_VENDOR_SIZE
+        )
+    except Exception:
+        return False
+
+
+def save_state(path, vendor, archive, payload):
+    state = {
+        "schema": 1,
+        "vendor": {
+            "path": str(vendor),
+            "size": vendor.stat().st_size,
+            "sha256": sha256_file(vendor),
+        },
+        "graphics_archive_sha256": sha256_file(
+            archive
+        ),
+        "payload": payload,
+    }
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    tmp = path.with_name(
+        ".%s.%d"
+        % (path.name, os.getpid())
+    )
+
+    tmp.write_text(
+        json.dumps(
+            state,
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    )
+
+    os.chmod(str(tmp), 0o644)
+    os.replace(str(tmp), str(path))
+
+    return state
+
+
+def prepare(args):
+    if not args.skip_container_check:
+        ensure_stopped()
+
+    vendor = Path(
+        os.path.realpath(str(args.vendor_image))
+    )
+
+    if not vendor.is_file():
+        raise PrepError(
+            "missing vendor image: %s"
+            % args.vendor_image
+        )
+
+    if image_has_loop(vendor):
+        raise PrepError(
+            "vendor image has a loop attachment; detach/reboot before preparation"
+        )
+
+    for tool in (
+        "debugfs",
+        "e2fsck",
+        "resize2fs",
+        "losetup",
+    ):
+        require_tool(tool)
+
+    archive = locate_graphics_archive(
+        args.graphics_archive
+    )
+
+    state_file = Path(args.state_file)
+    state = load_state(state_file)
+
+    if state_matches(
+        state,
+        vendor,
+        archive,
+    ):
+        payload = verify_payload_in_image(vendor)
+
+        print(
+            "%s: Android vendor image already prepared"
+            % PACKAGE
+        )
+
+        for path, digest in sorted(
+            payload.items()
+        ):
+            print(
+                "%s sha256=%s"
+                % (path, digest)
+            )
+
+        return 0
+
+    # Fail closed: without a valid state marker,
+    # mutate only the exact pristine pinned image.
+    verify_pristine_vendor(vendor)
+
+    stage = Path(
+        tempfile.mkdtemp(
+            prefix=".treltexx-image-prep-"
+        )
+    )
+
+    try:
+        extract_graphics(
+            archive,
+            stage,
+        )
+
+        run_fsck(vendor)
+
+        os.truncate(
+            str(vendor),
+            FINAL_VENDOR_SIZE,
+        )
+
+        run(
+            [
+                require_tool("resize2fs"),
+                str(vendor),
+            ]
+        )
+
+        if (
+            vendor.stat().st_size
+            != FINAL_VENDOR_SIZE
+        ):
+            raise PrepError(
+                "vendor.img did not reach final size"
+            )
+
+        for rel, info in GRAPHICS_FILES.items():
+            debugfs_replace(
+                vendor,
+                info["image_path"],
+                stage / rel,
+                info["sha256"],
+            )
+
+        run_fsck(vendor)
+
+        if (
+            vendor.stat().st_size
+            != FINAL_VENDOR_SIZE
+        ):
+            raise PrepError(
+                "vendor.img final size changed unexpectedly"
+            )
+
+        payload = verify_payload_in_image(
+            vendor
+        )
+
+        state = save_state(
+            state_file,
+            vendor,
+            archive,
+            payload,
+        )
+
+        print(
+            "%s: Android vendor preparation complete"
+            % PACKAGE
+        )
+
+        print(
+            "vendor_size=%d"
+            % vendor.stat().st_size
+        )
+
+        print(
+            "vendor_sha256=%s"
+            % state["vendor"]["sha256"]
+        )
+
+        for path, digest in sorted(
+            payload.items()
+        ):
+            print(
+                "%s sha256=%s"
+                % (path, digest)
+            )
+
+        return 0
+
+    finally:
+        shutil.rmtree(
+            str(stage),
+            ignore_errors=True,
+        )
+
+
+def status(args):
+    vendor = Path(
+        os.path.realpath(str(args.vendor_image))
+    )
+
+    print("vendor=%s" % vendor)
+
+    if vendor.is_file():
+        print(
+            "vendor_size=%d"
+            % vendor.stat().st_size
+        )
+        print(
+            "vendor_sha256=%s"
+            % sha256_file(vendor)
+        )
+    else:
+        print("vendor=missing")
+
+    state = Path(args.state_file)
+
+    print(
+        "state=%s"
+        % (
+            "present"
+            if state.is_file()
+            else "missing"
+        )
+    )
+
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--vendor-image",
+        default=str(DEFAULT_VENDOR_IMAGE),
+    )
+
+    parser.add_argument(
+        "--graphics-archive",
+    )
+
+    parser.add_argument(
+        "--state-file",
+        default=str(DEFAULT_STATE_FILE),
+    )
+
+    parser.add_argument(
+        "--skip-container-check",
+        action="store_true",
+        help="test/build-PC use only",
+    )
+
+    parser.add_argument(
+        "--status",
+        action="store_true",
+    )
+
+    args = parser.parse_args()
+
+    if os.geteuid() != 0:
+        raise PrepError("must run as root")
+
+    if args.status:
+        return status(args)
+
+    return prepare(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+
+    except PrepError as exc:
+        print(
+            "%s: ERROR: %s"
+            % (PACKAGE, exc),
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    except KeyboardInterrupt:
+        print(
+            "%s: interrupted" % PACKAGE,
+            file=sys.stderr,
+        )
+        sys.exit(130)

@@ -1,0 +1,28 @@
+# Pinned Waydroid Android 11 image metadata for treltexx clean setup.
+#
+# Initial W18-06 bring-up uses VANILLA + HALIUM_11 only.
+# The GApps ZIP identity is recorded now for the later dual-profile stage.
+
+system.filename=lineage-18.1-20250510-VANILLA-waydroid_arm-system.zip
+system.url=https://sourceforge.net/projects/waydroid/files/images/system/lineage/waydroid_arm/lineage-18.1-20250510-VANILLA-waydroid_arm-system.zip/download
+system.zip_size=589886490
+system.zip_sha256=33398fd5056c8e1391a88728e6bf0848cacbcb0bc66c7a8fe6634e7665d6025d
+system.image_size=1210585088
+system.image_sha256=bc032c68d99078088244ede3fd1316fb600ff09cd36559a4f43964fbdd4d78ff
+
+vendor.filename=lineage-18.1-20250510-HALIUM_11-waydroid_arm-vendor.zip
+vendor.url=https://sourceforge.net/projects/waydroid/files/images/vendor/waydroid_arm/lineage-18.1-20250510-HALIUM_11-waydroid_arm-vendor.zip/download
+vendor.zip_size=22966439
+vendor.zip_sha256=7dcc2a7543bb1588c209d932a580b9fed53a55879929a250ff80edea036f0722
+vendor.image_size=46100480
+vendor.image_sha256=ccb8080258dcc0935495f0f6e711bf1e99d19dccde81290c9fe557b2327aa978
+vendor.prepared_size=100663296
+
+graphics.filename=treltexx-lineage18.1-graphics-stage1.tar.gz
+graphics.sha256=a5eec4865015401a020ec8654bcf897c41dae8666bc273b966422cdaa6764546
+graphics.mali.sha256=9d6a02557055ec1b145269cb39f602bce102da74ae4d71bd0a6169d8a4573da9
+graphics.gralloc.sha256=a4c80cc96055a241a799d4578d935415ae3fa58e6d389adb3618389b7ada295b
+
+gapps.filename=lineage-18.1-20250510-GAPPS-waydroid_arm-system.zip
+gapps.zip_size=673455986
+gapps.zip_sha256=34cc8df888bd662455e9e37d3f82eaf390a43665aab6f8a2b5691ee595855aa3
